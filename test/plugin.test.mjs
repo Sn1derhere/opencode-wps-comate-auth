@@ -91,6 +91,87 @@ test("loader.fetch 透传 body 并注入身份头", async () => {
   }
 });
 
+async function forwardedBody(input, init) {
+  const original = globalThis.fetch;
+  let body;
+  globalThis.fetch = async (url, options) => {
+    body = await new Request(url, options).text();
+    return new Response("data: [DONE]\n\n");
+  };
+  try {
+    const plugin = await WpsComateAuthPlugin({}, {});
+    const loader = await plugin.auth.loader(async () => ({ type: "api", key: COOKIE }));
+    await loader.fetch(input, init);
+    return body;
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+test("loader.fetch 仅转换工具参数 schema 中的数组型 type", async () => {
+  const example = { type: ["a", "b"] };
+  const parameters = {
+    type: "object",
+    properties: {
+      query: { type: ["string", "null"] },
+      rows: {
+        type: ["null", "array"],
+        items: {
+          type: "object",
+          properties: { id: { type: ["null", "integer", "string"] } },
+        },
+      },
+      options: { anyOf: [{ type: ["boolean", "null"] }], default: example },
+    },
+    required: ["query"],
+    examples: [example],
+  };
+  const payload = {
+    stream: true,
+    messages: [{ role: "user", content: "查找" }],
+    metadata: example,
+    tools: [
+      { type: "function", function: { name: "search", parameters } },
+      { type: "function", function: { name: "other", parameters: { type: ["object"] } } },
+    ],
+  };
+  const body = await forwardedBody(CHAT_URL, { method: "POST", body: JSON.stringify(payload) });
+  parameters.properties.query.type = "string";
+  parameters.properties.rows.type = "array";
+  parameters.properties.rows.items.properties.id.type = "integer";
+  parameters.properties.options.anyOf[0].type = "boolean";
+  payload.tools[1].function.parameters.type = "object";
+  assert.deepEqual(JSON.parse(body), payload);
+});
+
+test("loader.fetch 处理 Request 正文，缺少具体类型时回退到 string", async () => {
+  const properties = {
+    count: { type: [null, "", "null", "integer"] },
+    empty: { type: [] },
+    nullable: { type: ["null"] },
+  };
+  const tools = [{ type: "function", function: { name: "read", parameters: { type: "object", properties } } }];
+  const request = new Request(CHAT_URL, { method: "POST", body: JSON.stringify({ tools }) });
+  const sent = JSON.parse(await forwardedBody(request));
+  assert.deepEqual(sent.tools[0].function.parameters.properties, {
+    count: { type: "integer" },
+    empty: { type: "string" },
+    nullable: { type: "string" },
+  });
+});
+
+test("loader.fetch 无需转换时保留原始正文，优先使用显式 body", async () => {
+  for (const body of [
+    '{ "tools": [] }',
+    '{ "tools": [{ "function": { "parameters": { "type": "object" } } }] }',
+    '{ "tools": [], "metadata": { "type": ["a", "b"] } }',
+    '{"tools":[{"function":{"parameters":{"type":[',
+  ]) {
+    const request = new Request(CHAT_URL, { method: "POST", body: "{}" });
+    assert.equal(await forwardedBody(request, { body }), body);
+  }
+});
+
 test("loader.fetch 只允许固定的 HTTPS 对话地址", async () => {
   const original = globalThis.fetch;
   let requests = 0;

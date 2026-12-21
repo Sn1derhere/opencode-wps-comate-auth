@@ -103,7 +103,7 @@ function resolveCookie(auth) {
 }
 
 // ---------------------------------------------------------------------------
-// 请求头
+// 对话请求与响应
 // ---------------------------------------------------------------------------
 
 function buildHeaders(cookie, inputHeaders) {
@@ -118,6 +118,48 @@ function buildHeaders(cookie, inputHeaders) {
     if (provided.has(name)) headers.set(name, provided.get(name));
   }
   return headers;
+}
+
+// 只遍历 JSON Schema 的子模式，避免把 default、examples 等数据当成模式。
+const SCHEMA_MAPS = new Set([
+  "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies",
+]);
+const SUBSCHEMAS = new Set([
+  "items", "prefixItems", "additionalItems", "contains", "unevaluatedItems",
+  "additionalProperties", "propertyNames", "unevaluatedProperties", "contentSchema",
+  "allOf", "anyOf", "oneOf", "not", "if", "then", "else",
+]);
+
+function normalizeChatBody(body) {
+  if (typeof body !== "string" || !body.includes('"tools"') || !/"type"\s*:\s*\[/.test(body)) return body;
+  let payload;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    return body;
+  }
+  if (!Array.isArray(payload?.tools)) return body;
+
+  let changed = false;
+  const pending = payload.tools.map((tool) => tool?.function?.parameters);
+  while (pending.length) {
+    const schema = pending.pop();
+    if (!schema || typeof schema !== "object") continue;
+    if (Array.isArray(schema.type)) {
+      // Comate 只接受单个类型，优先保留联合类型中第一个非 null 的类型。
+      schema.type = schema.type.find((t) => typeof t === "string" && t && t !== "null") ?? "string";
+      changed = true;
+    }
+    for (const [key, value] of Object.entries(schema)) {
+      if (!value || typeof value !== "object") continue;
+      if (SCHEMA_MAPS.has(key)) pending.push(...Object.values(value));
+      else if (SUBSCHEMAS.has(key)) {
+        if (Array.isArray(value)) pending.push(...value);
+        else pending.push(value);
+      }
+    }
+  }
+  return changed ? JSON.stringify(payload) : body;
 }
 
 function chatResponse(response) {
@@ -307,8 +349,17 @@ export const WpsComateAuthPlugin = async ({ client } = {}, options) => {
             const url = URL.parse(request?.url ?? input);
             if (url?.href !== CHAT_URL) throw new Error("Comate 对话请求地址不受支持");
             try {
+              let body = init?.body;
+              if (body == null && request?.body) {
+                const text = await request.clone().text();
+                const normalized = normalizeChatBody(text);
+                if (normalized !== text) body = normalized;
+              } else {
+                body = normalizeChatBody(body);
+              }
               const response = await fetch(request ?? CHAT_URL, {
                 ...init,
+                body,
                 headers: buildHeaders(cookie, init?.headers ?? request?.headers),
                 redirect: "error",
                 proxy: proxyOf(opts),
